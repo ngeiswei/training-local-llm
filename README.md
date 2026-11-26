@@ -104,3 +104,12 @@ python viz_table.py encode
 ### Why this matters
 
 The bigram cannot use context: its output depends only on the current character. That is precisely the limitation that attention removes, so this table is the baseline against which every later model is measured.
+
+## License
+
+Dual licensed, at your option, under either of:
+
+- [GPL-3.0](LICENSE) — see `LICENSE`
+- [MIT](LICENSE-MIT) — see `LICENSE-MIT`
+
+In other words: you may use this code under the terms of the GPL-3.0, or under the much more permissive terms of the MIT license. Pick whichever suits you.
