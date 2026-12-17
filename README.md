@@ -107,6 +107,7 @@ favoured, blue = disfavoured) and the row-wise softmax (yellow = high
 probability). The title tracks the step, the loss, and what the model
 currently thinks follows `q`.
 
+![animated bigram table over training](viz/table.gif)
 ![bigram table over training](viz/contact_sheet.png)
 
 The colour scale is fixed across all frames, so early frames look
