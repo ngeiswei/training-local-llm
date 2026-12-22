@@ -16,13 +16,21 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 import common
-from common import block_size, vocab_size, device
 
 # --------------------------------------------------------------------------
-# architecture hyperparameters
+# this experiment's configuration
 # --------------------------------------------------------------------------
+SEED = 1337
+
 n_embd = 64          # width of the representation (was vocab_size in the bigram)
 n_head = 1           # single head for now; head_size = n_embd
+
+CFG = common.Config(
+    block_size=32,   # context length: how far back a token may look
+    batch_size=64,
+    max_steps=3000,
+    lr=1e-3,
+)
 
 
 # --------------------------------------------------------------------------
@@ -31,7 +39,7 @@ n_head = 1           # single head for now; head_size = n_embd
 class Head(nn.Module):
     """Single head of self-attention, with a causal mask."""
 
-    def __init__(self, head_size):
+    def __init__(self, n_embd, head_size, block_size):
         super().__init__()
         self.key = nn.Linear(n_embd, head_size, bias=False)
         self.query = nn.Linear(n_embd, head_size, bias=False)
@@ -42,12 +50,19 @@ class Head(nn.Module):
     def forward(self, x):
         B, T, C = x.shape
         k = self.key(x)                              # (B, T, head_size)
+        print("k =", k)
         q = self.query(x)                            # (B, T, head_size)
+        print("q =", q)
+        v = self.value(x)
+        print("v =", v)
         # affinity: how much does each token care about each other token
         wei = q @ k.transpose(-2, -1) * k.shape[-1] ** -0.5     # (B, T, T)
+        print("wei (before mask) =", wei)
         # causal mask: -inf above the diagonal -> exp(-inf) = 0 after softmax
         wei = wei.masked_fill(self.tril[:T, :T] == 0, float("-inf"))
+        print("wei (after mask) =", wei)
         wei = F.softmax(wei, dim=-1)
+        print("wei (after softmax) =", wei)
         return wei @ self.value(x)                   # (B, T, head_size)
 
 
@@ -55,19 +70,24 @@ class Head(nn.Module):
 # the model
 # --------------------------------------------------------------------------
 class AttentionModel(nn.Module):
-    def __init__(self):
+    def __init__(self, vocab_size, block_size, n_embd=n_embd):
         super().__init__()
         self.token_embedding = nn.Embedding(vocab_size, n_embd)
         self.position_embedding = nn.Embedding(block_size, n_embd)
-        self.head = Head(n_embd)                     # head_size == n_embd for one head
+        # head_size == n_embd for a single head
+        self.head = Head(n_embd, n_embd, block_size)
         self.lm_head = nn.Linear(n_embd, vocab_size)
 
     def forward(self, idx, targets=None):
         B, T = idx.shape
         tok = self.token_embedding(idx)                          # (B, T, n_embd)
+        print("tok =", tok)
         pos = self.position_embedding(torch.arange(T, device=idx.device))  # (T, n_embd)
+        print("pos =", pos)
         x = tok + pos                                            # broadcast over batch
+        print("x (before head) =", x)
         x = self.head(x)                                         # (B, T, n_embd)
+        print("x (after head) =", x)
         logits = self.lm_head(x)                                 # (B, T, vocab_size)
 
         if targets is None:
@@ -81,14 +101,17 @@ class AttentionModel(nn.Module):
 # run it
 # --------------------------------------------------------------------------
 if __name__ == "__main__":
-    model = AttentionModel().to(device)
-    common.print_setup(n_embd=n_embd, n_head=n_head)
+    common.set_seed(SEED)
+    ds = common.load_tinyshakespeare()
+    model = AttentionModel(ds.vocab_size, CFG.block_size).to(common.device)
+
+    common.print_setup(ds, CFG, n_embd=n_embd, n_head=n_head)
     common.print_parameters(model, show_values=common.values_from_argv())
     print()
 
-    common.train(model)
+    common.train(model, ds, CFG)
 
     print("\n--- sample (temperature 1.0) ---")
-    print(common.generate(model, "ROMEO: ", 300))
+    print(common.generate(model, ds, CFG, "ROMEO: ", 300))
     print("\n--- sample (temperature 0.5) ---")
-    print(common.generate(model, "ROMEO: ", 300, temperature=0.5))
+    print(common.generate(model, ds, CFG, "ROMEO: ", 300, temperature=0.5))

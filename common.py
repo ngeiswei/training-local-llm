@@ -1,70 +1,95 @@
-# common.py — everything that is NOT architecture.
+# common.py — everything that is NOT architecture and NOT hyperparameters.
 #
 # Shared by every stage of the tutorial (attention_model.py, transformer.py,
-# gpt.py, ...), so each stage file contains ONLY its model and the diff
-# between two stages is purely architectural.
+# gpt.py, micro_attention_model.py, ...), so each experiment file contains
+# ONLY its model and its own configuration.
 #
-#   data + tokenizer        load_data()
-#   batching                get_batch()
-#   training loop           train(model)
-#   evaluation              estimate_loss(model)
-#   sampling                generate(model, ...)
-#   introspection           print_parameters(model, ...)
+#   Config                  dataclass holding block_size / batch_size / steps / lr
+#   CharDataset             char-level tokenizer + train/val split for a string
+#   load_tinyshakespeare()  the default corpus
+#   get_batch()             random (x, y) windows
+#   estimate_loss()         averaged train/val loss
+#   train()                 the loop that never changes
+#   generate()              autoregressive sampling
+#   print_parameters()      parameter inventory
 import os
 import sys
 import urllib.request
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
-# --------------------------------------------------------------------------
-# configuration: data and training (architecture lives in the stage files)
-# --------------------------------------------------------------------------
-SEED = 1337
-torch.manual_seed(SEED)
-
-block_size = 32      # context length: how far back a token may look
-batch_size = 64
-max_steps = 3000
-lr = 1e-3
-eval_interval = 250
-eval_iters = 20
-
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
-URL = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
-PATH = "data/tinyshakespeare.txt"
+
+def set_seed(seed):
+    torch.manual_seed(seed)
+
+
+# --------------------------------------------------------------------------
+# configuration: owned by each experiment file
+# --------------------------------------------------------------------------
+@dataclass
+class Config:
+    block_size: int
+    batch_size: int
+    max_steps: int
+    lr: float
+    eval_interval: int = 250
+    eval_iters: int = 20
+
 
 # --------------------------------------------------------------------------
 # data + character-level tokenizer
 # --------------------------------------------------------------------------
-os.makedirs("data", exist_ok=True)
-if not os.path.exists(PATH):
-    urllib.request.urlretrieve(URL, PATH)
+class CharDataset:
+    """Character-level tokenizer and train/val split for a given string."""
 
-text = open(PATH, encoding="utf-8").read()
-chars = sorted(set(text))
-vocab_size = len(chars)
-stoi = {c: i for i, c in enumerate(chars)}
-itos = {i: c for i, c in enumerate(chars)}
-encode = lambda s: [stoi[c] for c in s]
-decode = lambda ids: "".join(itos[i] for i in ids)
+    def __init__(self, text, name="dataset"):
+        self.text = text
+        self.name = name
+        self.chars = sorted(set(text))
+        self.vocab_size = len(self.chars)
+        self.stoi = {c: i for i, c in enumerate(self.chars)}
+        self.itos = {i: c for i, c in enumerate(self.chars)}
+        self.ids = torch.tensor(
+            [self.stoi[c] for c in text], dtype=torch.long
+        )
+        n = int(0.9 * len(self.ids))
+        self.train, self.val = self.ids[:n], self.ids[n:]
 
-data = torch.tensor(encode(text), dtype=torch.long)
-_n = int(0.9 * len(data))
-train_data, val_data = data[:_n], data[_n:]
+    def encode(self, s):
+        return [self.stoi[c] for c in s]
+
+    def decode(self, ids):
+        return "".join(self.itos[i] for i in ids)
+
+
+TINY_SHAKESPEARE_URL = (
+    "https://raw.githubusercontent.com/karpathy/char-rnn/master/"
+    "data/tinyshakespeare/input.txt"
+)
+TINY_SHAKESPEARE_PATH = "data/tinyshakespeare.txt"
+
+
+def load_tinyshakespeare(path=TINY_SHAKESPEARE_PATH):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    if not os.path.exists(path):
+        urllib.request.urlretrieve(TINY_SHAKESPEARE_URL, path)
+    return CharDataset(open(path, encoding="utf-8").read(), name="tinyshakespeare")
 
 
 # --------------------------------------------------------------------------
 # batching
 # --------------------------------------------------------------------------
-def get_batch(split):
+def get_batch(ds, cfg, split):
     """A batch of (x, y) where y is x shifted one position left."""
-    d = train_data if split == "train" else val_data
-    ix = torch.randint(len(d) - block_size, (batch_size,))
-    x = torch.stack([d[i : i + block_size] for i in ix])
-    y = torch.stack([d[i + 1 : i + block_size + 1] for i in ix])
+    d = ds.train if split == "train" else ds.val
+    ix = torch.randint(len(d) - cfg.block_size, (cfg.batch_size,))
+    x = torch.stack([d[i : i + cfg.block_size] for i in ix])
+    y = torch.stack([d[i + 1 : i + cfg.block_size + 1] for i in ix])
     return x.to(device), y.to(device)
 
 
@@ -72,14 +97,14 @@ def get_batch(split):
 # training
 # --------------------------------------------------------------------------
 @torch.no_grad()
-def estimate_loss(model, iters=None):
-    iters = eval_iters if iters is None else iters
+def estimate_loss(model, ds, cfg, iters=None):
+    iters = cfg.eval_iters if iters is None else iters
     model.eval()
     out = {}
     for split in ("train", "val"):
         losses = torch.zeros(iters)
         for i in range(iters):
-            xb, yb = get_batch(split)
+            xb, yb = get_batch(ds, cfg, split)
             _, loss = model(xb, yb)
             losses[i] = loss.item()
         out[split] = losses.mean().item()
@@ -87,17 +112,16 @@ def estimate_loss(model, iters=None):
     return out
 
 
-def train(model, steps=None, learning_rate=None, verbose=True):
+def train(model, ds, cfg, verbose=True):
     """The loop that never changes: forward -> zero -> backward -> step."""
-    steps = max_steps if steps is None else steps
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr if learning_rate is None else learning_rate)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr)
 
-    for step in range(steps):
-        if verbose and (step % eval_interval == 0 or step == steps - 1):
-            e = estimate_loss(model)
+    for step in range(cfg.max_steps):
+        if verbose and (step % cfg.eval_interval == 0 or step == cfg.max_steps - 1):
+            e = estimate_loss(model, ds, cfg)
             print(f"step {step:5d} | train {e['train']:.4f} | val {e['val']:.4f}")
 
-        xb, yb = get_batch("train")
+        xb, yb = get_batch(ds, cfg, "train")
         _, loss = model(xb, yb)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -110,17 +134,23 @@ def train(model, steps=None, learning_rate=None, verbose=True):
 # sampling
 # --------------------------------------------------------------------------
 @torch.no_grad()
-def generate(model, prompt="\n", n_tokens=300, temperature=1.0):
+def generate(model, ds, cfg, prompt="\n", n_tokens=300, temperature=1.0):
     """Autoregressive sampling, sliding a window of block_size tokens."""
     model.eval()
-    idx = torch.tensor([encode(prompt)], dtype=torch.long, device=device)
+    print("generate, prompt = ", prompt)
+    idx = torch.tensor([ds.encode(prompt)], dtype=torch.long, device=device)
+    print("idx =", idx)
     for _ in range(n_tokens):
-        idx_cond = idx[:, -block_size:]          # never exceed the context
+        idx_cond = idx[:, -cfg.block_size :]      # never exceed the context
+        print("idx_cond =", idx_cond)
         logits, _ = model(idx_cond)
-        logits = logits[:, -1, :] / temperature  # last position only
+        print("logits =", logits)
+        logits = logits[:, -1, :] / temperature   # last position only
         probs = F.softmax(logits, dim=-1)
+        print("probs =", probs)
         idx = torch.cat((idx, torch.multinomial(probs, 1)), dim=1)
-    return decode(idx[0].tolist())
+        print("idx =", idx)
+    return ds.decode(idx[0].tolist())
 
 
 # --------------------------------------------------------------------------
@@ -132,9 +162,6 @@ PARAM_NOTES = {
     "head.key.weight":           "K: what a token ADVERTISES for matching",
     "head.query.weight":         "Q: what a token is LOOKING FOR",
     "head.value.weight":         "V: what a token HANDS BACK when selected",
-    "final_head.key.weight":     "K: what a token ADVERTISES for matching",
-    "final_head.query.weight":   "Q: what a token is LOOKING FOR",
-    "final_head.value.weight":   "V: what a token HANDS BACK when selected",
     "mlp.fc1.weight":            "expand    n_embd -> 4*n_embd",
     "mlp.fc1.bias":              "expand    bias",
     "mlp.fc2.weight":            "contract  4*n_embd -> n_embd",
@@ -240,11 +267,16 @@ def print_parameters(model, notes=None, show_values=False, rows=3, cols=6):
 
 
 # --------------------------------------------------------------------------
-# small conveniences for the stage files' __main__ blocks
+# small conveniences for the experiment files' __main__ blocks
 # --------------------------------------------------------------------------
-def print_setup(**extra):
-    """One-line header: device, data shape, and any architecture params."""
-    bits = [f"device={device}", f"vocab_size={vocab_size}", f"block_size={block_size}"]
+def print_setup(ds, cfg, **extra):
+    """One-line header: device, corpus shape and the config in use."""
+    bits = [
+        f"device={device}",
+        f"corpus={ds.name}",
+        f"vocab_size={ds.vocab_size}",
+    ]
+    bits += [f"{k}={v}" for k, v in vars(cfg).items()]
     bits += [f"{k}={v}" for k, v in extra.items()]
     print("  ".join(bits))
 

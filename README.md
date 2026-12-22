@@ -268,6 +268,90 @@ point for everything after it. Note how little the single head achieves — that
 gap is the motivation for the next stage, where each of multi-head, MLP,
 residual and LayerNorm gets added and measured separately.
 
+## The affine model (no attention at all)
+
+`affine_model.py` removes the attention head entirely. What is left is:
+
+```
+token idx -> embedding(n_embd) -> [+ position] -> lm_head -> softmax
+```
+
+With `block_size = 1` this is a bare lookup `token -> next token`, in 4–19
+parameters. It is *not* the bigram: the bigram stores a full `V × V` table,
+whereas here that table must be produced as a product of two thin matrices, so
+it has rank at most `n_embd + 1`.
+
+### Run it
+
+```bash
+python affine_model.py --segments learnable --alphabet 3 --n-embd 1
+python affine_model.py --segments learnable --alphabet 4 --no-position
+python affine_model.py --segments xor --n-embd 1
+python affine_model.py --sweep-alphabet        # periods 1..6 in one table
+python affine_model.py -v                      # dump weights
+```
+
+`--alphabet k` sets the period of the learnable pattern: `1` = `aaaa`,
+`2` = `abab`, `3` = `abcabc`, `4` = `abcdabcd`, …
+
+### What it shows
+
+**Every period is learned with `n_embd = 1`.** That refutes the natural guess
+that a k-cycle needs rank k−1:
+
+| period | pattern | vocab | params | rank | loss |
+|---|---|---|---|---|---|
+| 1 | `a` | 1 | 4 | 1 | 0.0000 |
+| 3 | `abc` | 3 | 10 | 2 | 0.0002 |
+| 6 | `abcdef` | 6 | 19 | 2 | 0.0026 |
+
+The reason: with `n_embd = 1` the embedding is a scalar `s`, so
+`logits[i][j] = aⱼ·sᵢ + bⱼ`. Each row is a point on a **line** through logit
+space; as `s` varies the argmax walks the upper envelope of V lines and visits
+up to V tokens. **Low rank limits how well the distribution is calibrated, not
+which token wins** — softmax and argmax discard everything except the ordering.
+
+### The three-way comparison that motivates attention
+
+For the XOR task, sweeping `block_size` isolates what each piece contributes:
+
+| model | `block_size` | xor loss | floor | gap | why |
+|---|---|---|---|---|---|
+| affine | 1 | 1.4176 | 1.3842 | **+0.03** | at the floor: the answer isn't in 1 token |
+| affine | 2 | 1.4502 | **0.0000** | **+1.45** | answer *is* in the window, but unreachable |
+| attention | 3 | 0.5248 | 0.0000 | **+0.52** | positions now mix → partial success |
+
+`floor` is the empirical conditional entropy of the next character given the
+last `block_size` tokens — the best *any* model could do with that window. So
+`gap = model − floor` isolates architectural limitation from missing
+information.
+
+The second row is the decisive one: with `block_size = 2` the floor drops to
+**zero**, so the information is fully present, yet the affine model stays at
+1.45 because **it never mixes positions**. That is exactly, measurably, what
+attention buys.
+
+### Files
+
+| file | contains |
+|---|---|
+| `synthetic.py` | the toy corpora and the measurements (`floor`, per-segment loss, transition table) |
+| `affine_model.py` | embedding → affine → logits. Nothing else |
+| `micro_attention_model.py` | the same corpora with the attention head, at `n_embd=6` / `block_size=3` |
+
+Both experiments share `synthetic.py`, so their numbers are directly
+comparable.
+
+### Why this matters
+
+The progression is now quantitative rather than rhetorical:
+
+```
+affine      no position mixing        periodic ✓   xor ✗ (at the floor)
+attention   mixing, no nonlinearity   periodic ✓   xor plateau 0.52
++ MLP       adds nonlinearity         periodic ✓   xor ?
+```
+
 ## License
 
 Dual licensed, at your option, under either of:
