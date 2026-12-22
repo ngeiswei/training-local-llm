@@ -196,6 +196,78 @@ The bigram could not use context. Here position `t` finally sees positions
 `0..t`. Next: put this into the model, add multiple heads, a feed-forward layer,
 residuals and LayerNorm, and the loss drops below the bigram's `2.5`.
 
+## The attention model
+
+`attention_model.py` is the first *trainable* model: the bigram plus causal
+self-attention. It finally beats the bigram.
+
+### Run it
+
+```bash
+source .venv/bin/activate
+python attention_model.py
+```
+
+Expect the loss to fall from `~4.18` to `~2.34`, followed by a sample. Roughly
+two minutes on the RX 6900 XT.
+
+| model | val loss | gain |
+|---|---|---|
+| bigram | ~2.50 | — |
+| attention only | **~2.34** | **−0.16** |
+
+A modest gain, and that is the lesson. Attention alone buys less than you would
+expect: it can only *mix* existing representations (a convex combination, so it
+cannot even subtract), and there is no per-token nonlinear computation between
+the embedding and the output. That is what the MLP is for. Residuals and
+LayerNorm are what make deep stacks trainable. The next stage adds those one at
+a time and measures each.
+
+### What changed from the bigram
+
+| # | change | why |
+|---|---|---|
+| 1 | `n_embd` (64) decoupled from `vocab_size` (65) | the representation is no longer the prediction |
+| 2 | positional embeddings | without them attention is order-blind and *worse* than the bigram |
+| 3 | one causal self-attention head | position `t` can read positions `0..t` |
+| 4 | `lm_head`: `n_embd → vocab_size` | produces the scores |
+
+Not there yet: multi-head, MLP, residual connections, LayerNorm, stacking.
+
+### Files
+
+| file | contains |
+|---|---|
+| `common.py` | data, tokenizer, batching, training loop, sampling, introspection |
+| `attention_model.py` | **only the architecture** |
+
+Everything non-architectural lives in `common.py`, so later stages
+(`transformer.py`, `gpt.py`) differ from this one only in the model itself.
+
+### Inspect the weights
+
+```bash
+python attention_model.py -v      # adds a value excerpt + min/max/mean/std
+```
+
+From Python:
+
+```python
+import common, attention_model as am
+common.print_parameters(am.model, show_values=True)
+```
+
+The `std` column is the useful one: `1.0` for the embeddings (`N(0,1)`, a gather)
+versus `~0.07` for the linear layers (kaiming, `±1/√fan_in`, a sum). After
+training, embeddings whose `std` grew are doing work.
+
+### Why this matters
+
+This is the first model that genuinely uses context, so it is the reference
+point for everything after it. Note how little the single head achieves — that
+gap is the motivation for the next stage, where each of multi-head, MLP,
+residual and LayerNorm gets added and measured separately.
+
 ## License
 
 Dual licensed, at your option, under either of:
