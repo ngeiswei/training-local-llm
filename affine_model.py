@@ -72,12 +72,22 @@ class AffineModel(nn.Module):
         self.lm_head = nn.Linear(n_embd, vocab_size)
 
     def forward(self, idx, targets=None):
+        # print("idx:")
+        # print(idx)
         B, T = idx.shape
         x = self.token_embedding(idx)                    # (B, T, n_embd)
+        # print("x:")
+        # print(x)
         if self.use_position:
             pos = self.position_embedding(torch.arange(T, device=idx.device))
+            # print("pos:")
+            # print(pos)
             x = x + pos                                  # (T, n_embd) broadcasts
+            # print("x:")
+            # print(x)
         logits = self.lm_head(x)                         # (B, T, vocab_size)
+        # print("logits:")
+        # print(logits)
 
         if targets is None:
             return logits, None
@@ -87,10 +97,50 @@ class AffineModel(nn.Module):
 
 
 # --------------------------------------------------------------------------
+# token sequence generation
+# --------------------------------------------------------------------------
+# Generation slides a window of `block_size` tokens and samples from the LAST
+# position. For this model that means only the final token matters: positions
+# never mix, and after the first few steps the last token always sits at the
+# same slot, so its position embedding is effectively constant. Generation is
+# therefore a Markov walk on the learned transition table -- which is exactly
+# why it locks onto a periodic pattern and never leaves it (until temperature
+# high enough to make it jump).
+def count_cycle_breaks(s, alphabet_size):
+    """How many consecutive pairs violate the intended cycle."""
+    pattern = synthetic.LEARNABLE_POOL[:alphabet_size]
+    bad = 0
+    for a, b in zip(s, s[1:]):
+        if a in pattern:
+            nxt = pattern[(pattern.index(a) + 1) % len(pattern)]
+            if b != nxt:
+                bad += 1
+    return bad
+
+
+def generation_phase(model, ds, cfg, prompt, n_tokens, segments, alphabet_size):
+    print()
+    print(f"--- generation (prompt={prompt!r}, {n_tokens} tokens) ---")
+    # The learned logits are very sharp (spread ~30 nats), so ordinary
+    # temperatures do nothing: even T=1 leaves probabilities at 0.9997.
+    # You need T ~ 5+ before sampling can jump off the cycle.
+    for temp in (0.2, 1.0, 15.0):
+        out = common.generate(model, ds, cfg, prompt, n_tokens, temperature=temp)
+        print(f"  T={temp:<4} {out!r}")
+        if "learnable" in segments:
+            breaks = count_cycle_breaks(out, alphabet_size)
+            total = max(1, len(out) - 1)
+            verdict = "perfect cycle" if breaks == 0 else f"{breaks}/{total} breaks"
+            print(f"          {verdict}")
+    print("  (T=temperature: divides the logits before softmax.")
+    print("   Below T~5 the rule is always followed; above it, sampling escapes.)")
+
+
+# --------------------------------------------------------------------------
 # one experiment
 # --------------------------------------------------------------------------
 def run(segments, alphabet_size, n_embd, block_size, use_position,
-        max_steps, verbose):
+        max_steps, verbose, gen_tokens=60, prompt=None):
     text, segs, masks = synthetic.build_corpus(segments, alphabet_size, seed=SEED)
     ds = common.CharDataset(text, name="affine:" + "+".join(segments))
     cfg = common.Config(
@@ -140,6 +190,14 @@ def run(segments, alphabet_size, n_embd, block_size, use_position,
         if "xor" in segments and {"y", "n"} <= set(ds.stoi):
             synthetic.xor_diagnostic(model, ds, cfg, segs, masks)
 
+        if gen_tokens > 0:
+            start = prompt
+            if start is None:
+                start = (synthetic.LEARNABLE_POOL[:alphabet_size]
+                         if "learnable" in segments else synthetic.XOR_PAYLOAD)
+            generation_phase(model, ds, cfg, start, gen_tokens,
+                             segments, alphabet_size)
+
     return got, floor, model, ds
 
 
@@ -157,6 +215,10 @@ if __name__ == "__main__":
     ap.add_argument("--steps", type=int, default=8000)
     ap.add_argument("--sweep-alphabet", action="store_true",
                     help="rerun for alphabet 1..6 and print the threshold table")
+    ap.add_argument("--generate", type=int, default=60,
+                    help="tokens to generate after training (0 disables)")
+    ap.add_argument("--prompt", default=None,
+                    help="generation prompt (default: the learnable pattern)")
     ap.add_argument("-v", "--values", action="store_true")
     args = ap.parse_args()
 
@@ -191,13 +253,13 @@ if __name__ == "__main__":
         print("through logit space whose argmax visits up to vocab tokens.")
         print("Low rank limits CALIBRATION, not which token wins.")
     else:
-        run(segments, args.alphabet, args.n_embd, args.block_size,
-            not args.no_position, args.steps, verbose=True)
-        # show the weights only at the end, so the output stays readable
+        _, _, model, ds = run(
+            segments, args.alphabet, args.n_embd, args.block_size,
+            not args.no_position, args.steps, verbose=True,
+            gen_tokens=args.generate, prompt=args.prompt,
+        )
+        # Dump the TRAINED weights. An earlier version rebuilt a fresh model
+        # here, so `-v` showed the random initialisation and disagreed with
+        # every value seen during training.
         if args.values:
-            text, segs, masks = synthetic.build_corpus(segments, args.alphabet, seed=SEED)
-            ds = common.CharDataset(text, name="affine")
-            common.set_seed(SEED)
-            model = AffineModel(ds.vocab_size, args.n_embd, args.block_size,
-                                not args.no_position).to(common.device)
-            common.print_parameters(model, show_values=True)
+            common.print_parameters(model, show_values=True, rows=64, cols=64)

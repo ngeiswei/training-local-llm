@@ -134,22 +134,35 @@ def train(model, ds, cfg, verbose=True):
 # sampling
 # --------------------------------------------------------------------------
 @torch.no_grad()
-def generate(model, ds, cfg, prompt="\n", n_tokens=300, temperature=1.0):
-    """Autoregressive sampling, sliding a window of block_size tokens."""
+def generate(model, ds, cfg, prompt="\n", n_tokens=300, temperature=1.0,
+             verbose=False):
+    """Autoregressive sampling, sliding a window of block_size tokens.
+
+    `verbose=True` prints the intermediate tensors of every step -- useful for
+    watching one token at a time, unreadable for long generations.
+    """
     model.eval()
-    print("generate, prompt = ", prompt)
+    if verbose:
+        print("generate, prompt = ", prompt)
     idx = torch.tensor([ds.encode(prompt)], dtype=torch.long, device=device)
-    print("idx =", idx)
+    if verbose:
+        print("idx =", idx)
     for _ in range(n_tokens):
         idx_cond = idx[:, -cfg.block_size :]      # never exceed the context
-        print("idx_cond =", idx_cond)
+        if verbose:
+            print("idx_cond =", idx_cond)
         logits, _ = model(idx_cond)
-        print("logits =", logits)
+        if verbose:
+            print("logits =", logits)
         logits = logits[:, -1, :] / temperature   # last position only
+        if verbose:
+            print("logits (last one, after temperature) =", logits)
         probs = F.softmax(logits, dim=-1)
-        print("probs =", probs)
+        if verbose:
+            print("probs =", probs)
         idx = torch.cat((idx, torch.multinomial(probs, 1)), dim=1)
-        print("idx =", idx)
+        if verbose:
+            print("idx =", idx)
     return ds.decode(idx[0].tolist())
 
 
